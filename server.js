@@ -4563,9 +4563,14 @@ registerDashboard(app, {
   createReportWorkbook,
   sendText: sendWhatsAppText,
   saveConversation,
-  sendReportNow: async (which) => {
+  sendReportNow: async (which, customDate) => {
     const today = riyadhDateString();
-    const date = which === 'yesterday' ? shiftDate(today, -1) : today;
+    let date = which === 'yesterday' ? shiftDate(today, -1) : today;
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(customDate || '')) && customDate <= today) {
+      date = customDate;
+    }
+
     return runDailyReport(date, { manual: true });
   },
   password: DASHBOARD_PASSWORD,
