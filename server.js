@@ -364,6 +364,15 @@ async function initializeDatabase() {
     );
   `);
 
+  // التقارير اليومية للمدير
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS daily_reports (
+      report_date DATE PRIMARY KEY,
+      full_text TEXT,
+      sent_at TIMESTAMP
+    );
+  `);
+
   // إيقاف البوت لعميل معيّن (لما المدير يرد بنفسه)
   await pool.query(`
     CREATE TABLE IF NOT EXISTS bot_paused (
@@ -4075,6 +4084,11 @@ async function processCustomerMessage(
       message
     );
 
+  // المدير يطلب التقرير الكامل (زر القالب أو كلمة "تقرير")
+  if (await maybeSendLatestReport(from, incoming.text)) {
+    return;
+  }
+
   // البوت موقوف لهذا العميل: نحفظ رسالته للمدير في اللوحة ولا نردّ
   if (await isBotPaused(from)) {
 
@@ -4574,6 +4588,498 @@ app.use(
 // تشغيل السيرفر
 // =====================================================
 
+// =====================================================
+// التقرير اليومي للمدير (كل يوم 12 بالليل بتوقيت السعودية)
+// =====================================================
+
+const DAILY_REPORT_TEMPLATE =
+  process.env.DAILY_REPORT_TEMPLATE ||
+  'daily_report';
+
+const DASHBOARD_URL =
+  process.env.DASHBOARD_URL ||
+  'https://taibah-agent-backend.onrender.com/admin';
+
+const REPORT_TOKEN =
+  process.env.REPORT_CRON_TOKEN || '';
+
+
+function riyadhDateString(date = new Date()) {
+
+  // YYYY-MM-DD بتوقيت الرياض
+  return new Date(
+    date.getTime() + 3 * 60 * 60 * 1000
+  ).toISOString().slice(0, 10);
+}
+
+
+function riyadhHour(date = new Date()) {
+
+  return new Date(
+    date.getTime() + 3 * 60 * 60 * 1000
+  ).getUTCHours();
+}
+
+
+function shiftDate(dateStr, days) {
+
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+
+function arabicDateLabel(dateStr) {
+
+  try {
+    return new Date(`${dateStr}T12:00:00Z`).toLocaleDateString(
+      'ar-SA-u-ca-gregory-nu-latn',
+      {
+        timeZone: 'UTC',
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+      }
+    );
+  } catch (e) {
+    return dateStr;
+  }
+}
+
+
+function shortPhone(p) {
+
+  const n = String(p || '');
+  return n.startsWith('966') ? `0${n.slice(3)}` : n;
+}
+
+
+// ملخص سطر واحد لكل عميل (Claude لو متاح، وإلا أول رسائله)
+async function summarizeCustomers(items) {
+
+  const fallback = (it) =>
+    it.texts.slice(0, 2).join(' / ').slice(0, 140) || '-';
+
+  const out = new Map(
+    items.map((it) => [it.phone, fallback(it)])
+  );
+
+  if (!ANTHROPIC_API_KEY || !items.length) {
+    return out;
+  }
+
+  try {
+
+    const payload = items.map((it) => ({
+      id: it.phone,
+      messages: it.texts.slice(0, 6).map((t) => t.slice(0, 200)),
+    }));
+
+    const response = await axios.post(
+      'https://api.anthropic.com/v1/messages',
+      {
+        model: INTENT_MODEL,
+        max_tokens: 1800,
+        system:
+          'لخّص لكل عميل في سطر واحد قصير بالعربي (أقل من 18 كلمة) وش يبي وش قال: نوع العقار، الميزانية، الحي، أو سؤاله. ' +
+          'رد JSON فقط بالشكل {"الرقم":"الملخص"} بدون أي كلام ثاني.',
+        messages: [
+          { role: 'user', content: JSON.stringify(payload) },
+        ],
+      },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': ANTHROPIC_API_KEY,
+          'anthropic-version': '2023-06-01',
+        },
+        timeout: 30000,
+      }
+    );
+
+    const raw = (response.data?.content || [])
+      .map((c) => c.text || '')
+      .join('');
+
+    const json = JSON.parse(
+      raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)
+    );
+
+    for (const [k, v] of Object.entries(json)) {
+      if (out.has(k) && String(v || '').trim()) {
+        out.set(k, String(v).trim().slice(0, 160));
+      }
+    }
+
+  } catch (err) {
+    console.error('Daily report summary fallback:', err.message);
+  }
+
+  return out;
+}
+
+
+async function buildDailyReport(dateStr) {
+
+  const day = `(created_at + INTERVAL '3 hours')::date = $1::date`;
+
+  const msgs = await pool.query(
+    `
+    SELECT customer_phone, message, created_at
+    FROM conversations
+    WHERE role = 'user' AND ${day}
+    ORDER BY created_at ASC
+    `,
+    [dateStr]
+  );
+
+  const byPhone = new Map();
+
+  for (const r of msgs.rows) {
+
+    const text = String(r.message || '').trim();
+
+    if (!text) continue;
+
+    if (!byPhone.has(r.customer_phone)) {
+      byPhone.set(r.customer_phone, []);
+    }
+
+    byPhone.get(r.customer_phone).push(text);
+  }
+
+  const phones = [...byPhone.keys()];
+
+  const managers = new Set(
+    [MANAGER_WHATSAPP_NUMBER, ...ADMIN_WHATSAPP_NUMBERS]
+      .filter(Boolean)
+      .map(normalizePhone)
+  );
+
+  const customerPhones = phones.filter((p) => !managers.has(p));
+
+  let newCount = 0;
+
+  if (customerPhones.length) {
+
+    const prev = await pool.query(
+      `
+      SELECT DISTINCT customer_phone
+      FROM conversations
+      WHERE role = 'user'
+        AND customer_phone = ANY($1)
+        AND (created_at + INTERVAL '3 hours')::date < $2::date
+      `,
+      [customerPhones, dateStr]
+    );
+
+    const old = new Set(prev.rows.map((r) => r.customer_phone));
+    newCount = customerPhones.filter((p) => !old.has(p)).length;
+  }
+
+  const esc = await pool.query(
+    `
+    SELECT customer_phone, question
+    FROM manager_escalations
+    WHERE ${day}
+    ORDER BY created_at ASC
+    `,
+    [dateStr]
+  );
+
+  const view = await pool.query(
+    `
+    SELECT customer_phone, property_name, requested_day, requested_time
+    FROM viewing_requests
+    WHERE ${day}
+    ORDER BY created_at ASC
+    `,
+    [dateStr]
+  );
+
+  const hot = new Map();
+  const needs = new Map();
+
+  for (const e of esc.rows) {
+
+    if (String(e.question || '').includes('احجز شراء')) {
+      hot.set(e.customer_phone, e.question);
+    } else {
+      needs.set(e.customer_phone, e.question);
+    }
+  }
+
+  const viewings = new Map();
+
+  for (const v of view.rows) {
+    viewings.set(
+      v.customer_phone,
+      `${v.property_name || ''} — ${v.requested_day || ''} ${v.requested_time || ''}`.trim()
+    );
+  }
+
+  const MAX_LIST = 25;
+
+  const summaries = await summarizeCustomers(
+    customerPhones.slice(0, MAX_LIST).map((p) => ({
+      phone: p,
+      texts: byPhone.get(p),
+    }))
+  );
+
+  const line = (p) =>
+    `• ${shortPhone(p)}\n  ${summaries.get(p) || (byPhone.get(p) || [])[0] || '-'}\n  wa.me/${p}`;
+
+  const parts = [];
+
+  parts.push(
+`📊 تقرير ${arabicDateLabel(dateStr)}
+━━━━━━━━━━━━━━
+👥 كلّموا البوت: ${customerPhones.length} عميل (جدد: ${newCount})
+🔥 جاهزين للشراء: ${hot.size}
+📅 طلبات معاينة: ${viewings.size}
+🔔 تحوّلوا لك: ${needs.size}`
+  );
+
+  if (!customerPhones.length) {
+    parts.push('ما كلّم البوت أحد اليوم.');
+  }
+
+  if (hot.size) {
+    parts.push(
+      '🔥 جاهزين للشراء (تواصل معهم أولاً):\n' +
+      [...hot.keys()].map(line).join('\n')
+    );
+  }
+
+  if (viewings.size) {
+    parts.push(
+      '📅 طلبوا معاينة:\n' +
+      [...viewings.entries()]
+        .map(([p, d]) => `• ${shortPhone(p)} — ${d}\n  wa.me/${p}`)
+        .join('\n')
+    );
+  }
+
+  if (needs.size) {
+    parts.push(
+      '🔔 أسئلة ما قدر البوت يجاوبها:\n' +
+      [...needs.entries()]
+        .map(([p, q]) => `• ${shortPhone(p)}: ${String(q).slice(0, 120)}\n  wa.me/${p}`)
+        .join('\n')
+    );
+  }
+
+  const special = new Set([...hot.keys(), ...viewings.keys(), ...needs.keys()]);
+
+  const rest = customerPhones
+    .filter((p) => !special.has(p))
+    .slice(0, MAX_LIST);
+
+  if (rest.length) {
+    parts.push(
+      '💬 باقي العملاء وش قالوا:\n' + rest.map(line).join('\n')
+    );
+  }
+
+  if (customerPhones.length > MAX_LIST) {
+    parts.push(`وفيه عملاء أكثر، التفاصيل كاملة في اللوحة:\n${DASHBOARD_URL}`);
+  }
+
+  return {
+    fullText: parts.join('\n\n'),
+    stats: {
+      total: customerPhones.length,
+      fresh: newCount,
+      hot: hot.size,
+      viewings: viewings.size,
+      needs: needs.size,
+    },
+  };
+}
+
+
+async function sendReportTemplate(to, dateStr, stats) {
+
+  try {
+
+    await axios.post(
+      `https://graph.facebook.com/v23.0/${PHONE_NUMBER_ID}/messages`,
+      {
+        messaging_product: 'whatsapp',
+        to: normalizePhone(to),
+        type: 'template',
+        template: {
+          name: DAILY_REPORT_TEMPLATE,
+          language: { code: 'ar' },
+          components: [
+            {
+              type: 'body',
+              parameters: [
+                { type: 'text', text: cleanTemplateParam(arabicDateLabel(dateStr), 40) },
+                { type: 'text', text: String(stats.total) },
+                { type: 'text', text: String(stats.hot) },
+                { type: 'text', text: String(stats.viewings) },
+                { type: 'text', text: String(stats.needs) },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        timeout: 30000,
+      }
+    );
+
+    return true;
+
+  } catch (err) {
+
+    console.error(
+      `❌ قالب التقرير اليومي "${DAILY_REPORT_TEMPLATE}" ما اشتغل مع ${to}:`,
+      err.response?.data?.error?.message || err.message
+    );
+
+    return false;
+  }
+}
+
+
+async function runDailyReport(dateStr, { force = false } = {}) {
+
+  const claim = await pool.query(
+    `
+    INSERT INTO daily_reports (report_date)
+    VALUES ($1::date)
+    ON CONFLICT (report_date) DO NOTHING
+    RETURNING report_date
+    `,
+    [dateStr]
+  );
+
+  if (!claim.rowCount && !force) {
+    return { skipped: true };
+  }
+
+  const { fullText, stats } = await buildDailyReport(dateStr);
+
+  await pool.query(
+    `UPDATE daily_reports SET full_text = $2, sent_at = NOW() WHERE report_date = $1::date`,
+    [dateStr, fullText]
+  );
+
+  let delivered = 0;
+
+  for (const to of alertRecipients()) {
+
+    // نافذة 24 ساعة مفتوحة: التقرير كامل نص. غير كده: قالب بالأرقام وزر "التقرير الكامل"
+    if (isWithin24h(to) && await sendWhatsAppText(to, fullText)) {
+      delivered += 1;
+      continue;
+    }
+
+    if (await sendReportTemplate(to, dateStr, stats)) {
+      delivered += 1;
+    }
+  }
+
+  console.log(`📊 Daily report ${dateStr}: ${stats.total} customers, delivered to ${delivered}`);
+
+  return { sent: true, delivered, stats };
+}
+
+
+// لو المدير ضغط زر "التقرير الكامل" أو كتب "تقرير اليوم"
+async function maybeSendLatestReport(from, text) {
+
+  if (!alertRecipients().includes(normalizePhone(from))) {
+    return false;
+  }
+
+  const t = String(text || '').trim();
+
+  if (
+    !t.includes('التقرير الكامل') &&
+    !/^(تقرير(\s+اليوم)?|تقرير\s+امس)$/.test(t)
+  ) {
+    return false;
+  }
+
+  try {
+
+    const r = await pool.query(
+      `SELECT full_text FROM daily_reports WHERE full_text IS NOT NULL ORDER BY report_date DESC LIMIT 1`
+    );
+
+    await sendWhatsAppText(
+      from,
+      r.rows[0]?.full_text || 'ما فيه تقرير جاهز بعد، يتجهز كل يوم 12 بالليل.'
+    );
+
+  } catch (err) {
+    console.error('Send latest report error:', err.message);
+  }
+
+  return true;
+}
+
+
+let reportTimer = null;
+
+function startDailyReportScheduler() {
+
+  const tick = async () => {
+
+    try {
+
+      const hour = riyadhHour();
+
+      // نرسل بين 12 بالليل و6 الفجر (لو السيرفر كان نايم نلحق الفائت)
+      if (hour < 0 || hour >= 6) {
+        return;
+      }
+
+      await runDailyReport(shiftDate(riyadhDateString(), -1));
+
+    } catch (err) {
+      console.error('Daily report error:', err.message);
+    }
+  };
+
+  reportTimer = setInterval(tick, 60 * 1000);
+  setTimeout(tick, 20 * 1000);
+}
+
+
+// رابط احتياطي يوقظ السيرفر (لو الخطة مجانية) ويرسل التقرير: /cron/daily-report?key=...
+app.get('/cron/daily-report', async (req, res) => {
+
+  if (!REPORT_TOKEN || req.query.key !== REPORT_TOKEN) {
+    return res.status(403).json({ error: 'forbidden' });
+  }
+
+  try {
+
+    const date =
+      /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
+        ? req.query.date
+        : shiftDate(riyadhDateString(), -1);
+
+    const result = await runDailyReport(date, { force: req.query.force === '1' });
+
+    res.json(result);
+
+  } catch (err) {
+    console.error('Cron daily report error:', err.message);
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
+
 async function startServer() {
 
   try {
@@ -4644,6 +5150,12 @@ async function startServer() {
 
         console.log(
           `Stop detection: enabled (intent model: ${ANTHROPIC_API_KEY ? INTENT_MODEL : 'disabled - keywords only'})`
+        );
+
+        startDailyReportScheduler();
+
+        console.log(
+          `Daily report: enabled at 12:00 AM Riyadh (template: ${DAILY_REPORT_TEMPLATE})`
         );
 
         startCampaignQueue().catch((err) => {
