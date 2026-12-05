@@ -4563,6 +4563,11 @@ registerDashboard(app, {
   createReportWorkbook,
   sendText: sendWhatsAppText,
   saveConversation,
+  sendReportNow: async (which) => {
+    const today = riyadhDateString();
+    const date = which === 'yesterday' ? shiftDate(today, -1) : today;
+    return runDailyReport(date, { manual: true });
+  },
   password: DASHBOARD_PASSWORD,
   maxNumbersPerCampaign: MAX_NUMBERS_PER_CAMPAIGN,
   defaultDelaySeconds: DEFAULT_SEND_DELAY_SECONDS,
@@ -4949,9 +4954,9 @@ async function sendReportTemplate(to, dateStr, stats) {
 }
 
 
-async function runDailyReport(dateStr, { force = false } = {}) {
+async function runDailyReport(dateStr, { force = false, manual = false } = {}) {
 
-  const claim = await pool.query(
+  const claim = manual ? { rowCount: 1 } : await pool.query(
     `
     INSERT INTO daily_reports (report_date)
     VALUES ($1::date)
@@ -4967,10 +4972,12 @@ async function runDailyReport(dateStr, { force = false } = {}) {
 
   const { fullText, stats } = await buildDailyReport(dateStr);
 
-  await pool.query(
-    `UPDATE daily_reports SET full_text = $2, sent_at = NOW() WHERE report_date = $1::date`,
-    [dateStr, fullText]
-  );
+  if (!manual) {
+    await pool.query(
+      `UPDATE daily_reports SET full_text = $2, sent_at = NOW() WHERE report_date = $1::date`,
+      [dateStr, fullText]
+    );
+  }
 
   let delivered = 0;
 
@@ -4989,7 +4996,7 @@ async function runDailyReport(dateStr, { force = false } = {}) {
 
   console.log(`📊 Daily report ${dateStr}: ${stats.total} customers, delivered to ${delivered}`);
 
-  return { sent: true, delivered, stats };
+  return { sent: true, delivered, stats, fullText, recipients: alertRecipients().length };
 }
 
 
