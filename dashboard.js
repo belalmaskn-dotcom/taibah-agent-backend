@@ -331,7 +331,7 @@ function registerDashboard(app, deps) {
           ORDER BY
             MAX(created_at) FILTER (WHERE role = 'user') DESC NULLS LAST,
             MAX(created_at) DESC
-          LIMIT 500
+          LIMIT 1500
           `,
           params
         );
@@ -442,13 +442,14 @@ function registerDashboard(app, deps) {
           FROM conversations c
           LEFT JOIN template_messages tm ON tm.id = c.template_msg_id
           WHERE c.customer_phone = $1
-          ORDER BY c.created_at ASC, c.id ASC
-          LIMIT 1000
+          ORDER BY c.created_at DESC, c.id DESC
+          LIMIT 2000
           `,
           [normalizePhone(req.params.phone)]
         );
 
-      res.json(result.rows);
+      // آخر 2000 رسالة، مرتبة من الأقدم للأحدث
+      res.json(result.rows.reverse());
 
     } catch (err) {
 
@@ -471,7 +472,7 @@ function registerDashboard(app, deps) {
           SELECT *
           FROM viewing_requests
           ORDER BY created_at DESC
-          LIMIT 500
+          LIMIT 1500
         `);
 
       res.json(result.rows);
@@ -493,7 +494,7 @@ function registerDashboard(app, deps) {
           SELECT *
           FROM manager_escalations
           ORDER BY created_at DESC
-          LIMIT 500
+          LIMIT 1500
         `);
 
       res.json(
@@ -680,7 +681,7 @@ function registerDashboard(app, deps) {
           FROM (${TEMPLATE_MESSAGES_SQL} ${campaignClause}) t
           WHERE ${TEMPLATE_FILTERS[filterKey]}
           ORDER BY id DESC
-          LIMIT 500
+          LIMIT 3000
           `,
           params
         );
@@ -738,7 +739,8 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#17231E">
 <title>لوحة بوت استثمارات طيبة</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1423,43 +1425,123 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     margin-bottom: 16px;
   }
 
+  /* ---------- زر "عرض المزيد" ---------- */
+
+  .more-wrap { text-align: center; padding: 16px 12px; border-top: 1px solid var(--line); }
+  .more-wrap .count-line { display: block; color: var(--muted); font-size: 13px; margin-bottom: 8px; }
+  .more-btn { min-width: 220px; padding: 11px 22px; font-size: 15px; }
+  .older-wrap { text-align: center; padding: 4px 0 10px; }
+
   /* ---------- Mobile ---------- */
 
   @media (max-width: 860px) {
 
-    .shell { grid-template-columns: 1fr; }
+    html, body { overflow-x: hidden; }
+    .shell { grid-template-columns: minmax(0, 1fr); }
+    aside, main { min-width: 0; max-width: 100vw; }
+    main { min-width: 0; padding: 14px 14px calc(40px + env(safe-area-inset-bottom)); }
 
     aside {
-      padding: 14px;
-      gap: 10px;
+      position: sticky; top: 0; z-index: 30; height: auto;
+      flex-direction: row; flex-wrap: wrap; align-items: center;
+      gap: 8px 10px; padding: 10px 14px 8px;
     }
-
+    .brand { order: 1; flex: 1; margin: 0; font-size: 18px; }
+    .brand small { font-size: 12px; }
     .rule { display: none; }
+    .aside-foot { order: 2; margin: 0; display: flex; gap: 6px; }
+    .aside-foot a, .aside-foot button { padding: 6px 12px; font-size: 13px; white-space: nowrap; }
 
     nav {
-      flex-direction: row;
-      overflow-x: auto;
-      padding-bottom: 4px;
+      order: 3; flex: 0 0 100%; flex-direction: row; gap: 6px;
+      overflow-x: auto; padding-bottom: 4px; scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
     }
-
+    nav::-webkit-scrollbar { display: none; }
     nav button {
-      width: auto;
-      white-space: nowrap;
-      border-right: 0;
-      border-bottom: 4px solid transparent;
+      width: auto; flex: none; white-space: nowrap; min-height: 42px;
+      padding: 6px 12px; border-right: 0; border-bottom: 4px solid transparent;
     }
-
     nav button.active { border-bottom-color: var(--c); }
 
-    .aside-foot {
-      grid-template-columns: 1fr 1fr;
-    }
-
-    main { padding: 18px 16px 40px; }
+    .crumb { display: none; }
+    .page-head { margin-bottom: 14px; gap: 8px; }
+    .page-head h2 { font-size: 22px; }
+    .page-head p { font-size: 14px; }
 
     .ledger { grid-template-columns: repeat(2, 1fr); }
+    .ledger .cell { padding: 12px 14px; }
+    .ledger .cell b { font-size: 24px; }
+    .ledger .cell span { font-size: 13px; }
 
-    .send-grid { grid-template-columns: 1fr; }
+    h3.sub { font-size: 16px; margin: 20px 0 8px; }
+    .hotlist h3 { padding: 12px 14px 4px; }
+    .hotlist > p { padding: 0 14px 10px; }
+    .hotlist .panel { padding: 0 10px 4px; }
+
+    .chips {
+      flex-wrap: nowrap; overflow-x: auto; margin: 0 -14px 12px;
+      padding: 0 14px 6px; scrollbar-width: none;
+    }
+    .chips::-webkit-scrollbar { display: none; }
+    .chip { flex: none; white-space: nowrap; padding: 6px 14px; }
+
+    .toolbar .field { max-width: none; }
+    .field, select.field, textarea.field { font-size: 16px; }
+    textarea.field { min-height: 140px; }
+    .btn { min-height: 44px; }
+    .btn-small { min-height: 38px; }
+
+    /* الجداول تتحول لكروت */
+    .panel { background: transparent; border: 0 !important; overflow: visible; }
+    table, thead, tbody, tr, td { display: block; }
+    table { min-width: 0; width: 100%; }
+    thead { display: none; }
+
+    tbody tr {
+      background: var(--paper); border: 1px solid var(--line);
+      border-right: 4px solid var(--accent); border-radius: 10px;
+      margin-bottom: 10px; padding: 8px 12px;
+      -webkit-tap-highlight-color: transparent;
+    }
+    tbody tr.clickable:active { background: var(--accent-soft); }
+
+    td {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 14px; padding: 5px 0; border: 0; text-align: right;
+    }
+    td::before { content: attr(data-label); flex: none; color: var(--muted); font-size: 13px; }
+    td[data-label=""]::before { content: none; }
+
+    td:first-child {
+      display: block; font-weight: 600; font-size: 16px;
+      padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px dashed var(--line);
+    }
+    td:first-child::before { content: none; }
+
+    .wa { display: inline-block; padding: 6px 16px; border: 1px solid var(--accent); border-radius: 8px; }
+    .snippet {
+      max-width: none; white-space: normal; display: -webkit-box;
+      -webkit-line-clamp: 2; -webkit-box-orient: vertical; text-align: right;
+    }
+    .why { max-width: none; }
+    .empty { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
+
+    .more-wrap { border-top: 0; padding: 6px 0 14px; }
+    .more-btn { width: 100%; min-height: 48px; }
+
+    .camp { padding: 12px 14px; }
+    .camp-actions .btn { flex: 1 1 auto; }
+
+    .send-grid { grid-template-columns: 1fr; gap: 14px; }
+    .card { padding: 14px; }
+
+    .drawer { width: 100%; height: 100vh; height: 100dvh; }
+    .drawer header { padding: 12px 14px; padding-top: calc(12px + env(safe-area-inset-top)); }
+    .drawer header button { min-height: 40px; padding: 4px 16px; }
+    .thread { padding: 12px 12px calc(16px + env(safe-area-inset-bottom)); -webkit-overflow-scrolling: touch; }
+    .msg { max-width: 92%; font-size: 15px; }
+    .login-box { padding: 26px 20px; }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -1751,6 +1833,40 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
   const filters = { customers: 'all', escalations: 'all', messages: 'all' };
 
+  // ---------- عرض المزيد: 30 صف في البداية وكل ضغطة تضيف 30 ----------
+  const PAGE = 30;
+  const shown = { customers: PAGE, escalations: PAGE, viewings: PAGE, messages: PAGE };
+  let viewingsData = [];
+
+  function moreButton(key, total, visible) {
+    if (visible >= total) return '';
+    return '<div class="more-wrap"><span class="count-line">عرض ' + visible + ' من ' + total + '</span>' +
+      '<button type="button" class="btn btn-ghost more-btn" data-more="' + key + '">عرض المزيد (' + Math.min(PAGE, total - visible) + ')</button></div>';
+  }
+
+  function resetShown(key) { if (shown[key] !== undefined) shown[key] = PAGE; }
+
+  // عنوان كل عمود يتكتب جوه الخلية عشان الجدول يتحول لكروت على الجوال
+  function labelTables() {
+    document.querySelectorAll('table').forEach((t) => {
+      const heads = Array.from(t.querySelectorAll('thead th')).map((h) => h.textContent.trim());
+      t.querySelectorAll('tbody tr').forEach((tr) => {
+        Array.from(tr.children).forEach((td, i) => td.setAttribute('data-label', heads[i] || ''));
+      });
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest ? e.target.closest('[data-more]') : null;
+    if (!b) return;
+    const key = b.dataset.more;
+    shown[key] += PAGE;
+    if (key === 'customers') renderCustomers();
+    if (key === 'escalations') renderEscalations();
+    if (key === 'viewings') renderViewings();
+    if (key === 'messages') renderMessages();
+  });
+
   let currentView = 'overview';
   let msgCampaign = null;
   let customers = [];
@@ -1786,6 +1902,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
       msgCampaign = null;
     }
 
+    resetShown(view);
     setView(view);
 
     if (view === 'customers') renderCustomers();
@@ -1920,6 +2037,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
   function renderCustomers() {
     renderChips($('#customerChips'), CUSTOMER_FILTERS, filters.customers, (f) => {
       filters.customers = f;
+      resetShown('customers');
       renderCustomers();
     });
 
@@ -1934,7 +2052,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
     $('#customersTable').innerHTML =
       '<table><thead><tr><th>العميل</th><th>آخر رسالة</th><th>آخر قالب</th><th>عدد رسائله</th><th>آخر نشاط</th><th></th></tr></thead><tbody>' +
-      rows.map((c) =>
+      rows.slice(0, shown.customers).map((c) =>
         '<tr class="clickable" data-phone="' + esc(c.customer_phone) + '">' +
           '<td><span class="ltr">' + esc(localPhone(c.customer_phone)) + '</span><br>' + tags(c) + '</td>' +
           '<td><div class="snippet">' + esc(c.last_message || 'وصله قالب ولم يردّ') + '</div></td>' +
@@ -1944,7 +2062,9 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
           '<td><a class="wa" target="_blank" rel="noopener" href="https://wa.me/' + esc(c.customer_phone) + '" onclick="event.stopPropagation()">واتساب</a></td>' +
         '</tr>'
       ).join('') +
-      '</tbody></table>';
+      '</tbody></table>' + moreButton('customers', rows.length, Math.min(shown.customers, rows.length));
+
+    labelTables();
 
     document.querySelectorAll('#customersTable tr.clickable').forEach((tr) => {
       tr.addEventListener('click', () => openConversation(tr.dataset.phone));
@@ -1959,10 +2079,15 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
   // ---------- Escalations ----------
 
-  function escalationTable(list, emptyText) {
+  function escalationTable(list, emptyText, key) {
     if (!list.length) return '<div class="empty">' + emptyText + '</div>';
+    const limit = key ? shown[key] : 8;
+    const total = list.length;
+    const more = key
+      ? moreButton(key, total, Math.min(limit, total))
+      : (total > limit ? '<div class="more-wrap"><button type="button" class="btn btn-ghost more-btn" data-go="escalations" data-filter="hot">عرض الكل (' + total + ')</button></div>' : '');
     return '<div class="panel" style="border:0"><table><thead><tr><th>العميل</th><th>الطلب</th><th>أُبلغ المدير؟</th><th>الوقت</th><th></th></tr></thead><tbody>' +
-      list.map((r) =>
+      list.slice(0, limit).map((r) =>
         '<tr class="clickable" data-phone="' + esc(r.customer_phone) + '">' +
           '<td><span class="ltr">' + esc(localPhone(r.customer_phone)) + '</span>' + (r.hot ? '<br><span class="tag hot">احجز شراء</span>' : '') + '</td>' +
           '<td><div class="snippet">' + esc(r.question) + '</div></td>' +
@@ -1971,12 +2096,13 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
           '<td><a class="wa" target="_blank" rel="noopener" href="https://wa.me/' + esc(r.customer_phone) + '" onclick="event.stopPropagation()">واتساب</a></td>' +
         '</tr>'
       ).join('') +
-      '</tbody></table></div>';
+      '</tbody></table></div>' + more;
   }
 
   function renderEscalations() {
     renderChips($('#escChips'), ESC_FILTERS, filters.escalations, (f) => {
       filters.escalations = f;
+      resetShown('escalations');
       renderEscalations();
     });
 
@@ -1986,12 +2112,15 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
     $('#escalationsTable').innerHTML = escalationTable(
       list,
-      filters.escalations === 'hot' ? 'لا يوجد عملاء ضغطوا على «احجز شراء» حتى الآن.' : 'لا توجد طلبات للمدير حتى الآن.'
+      filters.escalations === 'hot' ? 'لا يوجد عملاء ضغطوا على «احجز شراء» حتى الآن.' : 'لا توجد طلبات للمدير حتى الآن.',
+      'escalations'
     );
 
     const seen = new Set();
     const hot = escalationsData.filter((r) => r.hot && !seen.has(r.customer_phone) && seen.add(r.customer_phone));
     $('#hotTable').innerHTML = escalationTable(hot, 'لا يوجد عملاء ضغطوا على «احجز شراء» حتى الآن.');
+
+    labelTables();
 
     document.querySelectorAll('#escalationsTable tr.clickable, #hotTable tr.clickable').forEach((tr) => {
       tr.addEventListener('click', () => openConversation(tr.dataset.phone));
@@ -2006,7 +2135,12 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
   // ---------- Viewings ----------
 
   async function loadViewings() {
-    const rows = await api('/admin/api/viewings');
+    viewingsData = await api('/admin/api/viewings');
+    renderViewings();
+  }
+
+  function renderViewings() {
+    const rows = viewingsData;
 
     if (!rows.length) {
       $('#viewingsTable').innerHTML = '<div class="empty">لا توجد طلبات معاينة حتى الآن.</div>';
@@ -2015,7 +2149,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
     $('#viewingsTable').innerHTML =
       '<table><thead><tr><th>العميل</th><th>العقار</th><th>اليوم</th><th>الوقت</th><th>الصفة</th><th>تاريخ الطلب</th></tr></thead><tbody>' +
-      rows.map((r) =>
+      rows.slice(0, shown.viewings).map((r) =>
         '<tr class="clickable" data-phone="' + esc(r.customer_phone) + '">' +
           '<td><span class="ltr">' + esc(localPhone(r.customer_phone)) + '</span></td>' +
           '<td>' + esc(r.property_name) + '</td>' +
@@ -2025,7 +2159,9 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
           '<td>' + esc(fmt(r.created_at)) + '</td>' +
         '</tr>'
       ).join('') +
-      '</tbody></table>';
+      '</tbody></table>' + moreButton('viewings', rows.length, Math.min(shown.viewings, rows.length));
+
+    labelTables();
 
     document.querySelectorAll('#viewingsTable tr.clickable').forEach((tr) => {
       tr.addEventListener('click', () => openConversation(tr.dataset.phone));
@@ -2074,6 +2210,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
       b.addEventListener('click', () => {
         const id = Number(b.dataset.campPick);
         msgCampaign = msgCampaign === id ? null : id;
+        resetShown('messages');
         loadMessagesView().catch(() => {});
       });
     });
@@ -2091,6 +2228,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
   function renderMessages() {
     renderChips($('#msgChips'), MSG_FILTERS, filters.messages, (f) => {
       filters.messages = f;
+      resetShown('messages');
       loadMessagesView().catch(() => {});
     });
 
@@ -2101,7 +2239,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
     $('#messagesTable').innerHTML =
       '<table><thead><tr><th>العميل</th><th>القالب</th><th>الحالة</th><th>آخر تحديث</th><th>ردّ العميل</th><th></th></tr></thead><tbody>' +
-      messagesData.map((r) =>
+      messagesData.slice(0, shown.messages).map((r) =>
         '<tr class="clickable" data-phone="' + esc(r.customer_phone) + '">' +
           '<td><span class="ltr">' + esc(localPhone(r.customer_phone)) + '</span></td>' +
           '<td>' + esc(r.template_name) + '</td>' +
@@ -2115,7 +2253,9 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
           '<td><a class="wa" target="_blank" rel="noopener" href="https://wa.me/' + esc(r.customer_phone) + '" onclick="event.stopPropagation()">واتساب</a></td>' +
         '</tr>'
       ).join('') +
-      '</tbody></table>';
+      '</tbody></table>' + moreButton('messages', messagesData.length, Math.min(shown.messages, messagesData.length));
+
+    labelTables();
 
     document.querySelectorAll('#messagesTable tr.clickable').forEach((tr) => {
       tr.addEventListener('click', () => openConversation(tr.dataset.phone));
@@ -2136,31 +2276,62 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
   // ---------- Conversation ----------
 
+  // المحادثة: نعرض آخر 50 رسالة وزرار في الأعلى يجيب الأقدم
+  const THREAD_PAGE = 50;
+  let convRows = [];
+  let convShown = THREAD_PAGE;
+
+  function renderThread(keepPlace) {
+    const el = $('#thread');
+    const prevHeight = el.scrollHeight;
+
+    if (!convRows.length) {
+      el.innerHTML = '<div class="empty">لا توجد رسائل.</div>';
+      return;
+    }
+
+    const start = Math.max(0, convRows.length - convShown);
+
+    el.innerHTML =
+      (start > 0
+        ? '<div class="older-wrap"><button type="button" class="btn btn-ghost btn-small" id="olderBtn">عرض رسائل أقدم (' + start + ')</button></div>'
+        : '') +
+      convRows.slice(start).map((m) => {
+        const isTpl = m.role === 'assistant' && String(m.message || '').startsWith('[قالب');
+        const cls = isTpl ? 'template' : (m.role === 'assistant' ? 'assistant' : 'user');
+        const status = m.tm_status ? ticks(m.tm_status, true) : '';
+        const why = m.tm_status === 'failed' && m.tm_error ? '<span class="why">' + esc(String(m.tm_error).slice(0, 120)) + '</span>' : '';
+        return '<div class="msg ' + cls + '">' + esc(m.message) + '<time><span>' + esc(fmt(m.created_at)) + '</span>' + status + why + '</time></div>';
+      }).join('');
+
+    const btn = $('#olderBtn');
+    if (btn) {
+      btn.addEventListener('click', () => {
+        convShown += THREAD_PAGE;
+        renderThread(true);
+      });
+    }
+
+    el.scrollTop = keepPlace ? el.scrollHeight - prevHeight : el.scrollHeight;
+  }
+
   async function openConversation(phone) {
     $('#drawerPhone').textContent = localPhone(phone);
     $('#drawerWa').href = 'https://wa.me/' + phone;
     $('#thread').innerHTML = '<div class="empty">جارٍ التحميل...</div>';
     $('#drawer').classList.add('open');
     $('#drawerBg').classList.add('open');
+    document.body.style.overflow = 'hidden';
 
-    const rows = await api('/admin/api/conversation/' + encodeURIComponent(phone));
-
-    $('#thread').innerHTML = rows.length
-      ? rows.map((m) => {
-          const isTpl = m.role === 'assistant' && String(m.message || '').startsWith('[قالب');
-          const cls = isTpl ? 'template' : (m.role === 'assistant' ? 'assistant' : 'user');
-          const status = m.tm_status ? ticks(m.tm_status, true) : '';
-          const why = m.tm_status === 'failed' && m.tm_error ? '<span class="why">' + esc(String(m.tm_error).slice(0, 120)) + '</span>' : '';
-          return '<div class="msg ' + cls + '">' + esc(m.message) + '<time><span>' + esc(fmt(m.created_at)) + '</span>' + status + why + '</time></div>';
-        }).join('')
-      : '<div class="empty">لا توجد رسائل.</div>';
-
-    $('#thread').scrollTop = $('#thread').scrollHeight;
+    convRows = await api('/admin/api/conversation/' + encodeURIComponent(phone));
+    convShown = THREAD_PAGE;
+    renderThread(false);
   }
 
   function closeDrawer() {
     $('#drawer').classList.remove('open');
     $('#drawerBg').classList.remove('open');
+    document.body.style.overflow = '';
   }
 
   $('#drawerClose').addEventListener('click', closeDrawer);
@@ -2311,6 +2482,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
   let searchTimer;
   $('#search').addEventListener('input', () => {
+    resetShown('customers');
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => loadCustomers().catch(() => {}), 350);
   });
