@@ -16,6 +16,8 @@ function registerDashboard(app, deps) {
     setCampaignStatus,
     extractNumbers,
     createReportWorkbook,
+    sendText,
+    saveConversation,
     password,
     maxNumbersPerCampaign = 500,
     defaultDelaySeconds = 8,
@@ -696,6 +698,112 @@ function registerDashboard(app, deps) {
   });
 
 
+
+  // =====================================================
+  // رد المدير على العميل + إيقاف/تشغيل البوت لكل عميل
+  // =====================================================
+
+  app.get('/admin/api/bot-state/:phone', requireLogin, async (req, res) => {
+
+    try {
+      const phone = normalizePhone(req.params.phone);
+
+      const r = await pool.query(
+        'SELECT 1 FROM bot_paused WHERE customer_phone = $1',
+        [phone]
+      );
+
+      const last = await pool.query(
+        `SELECT MAX(created_at) AS t FROM conversations
+         WHERE customer_phone = $1 AND role = 'user'`,
+        [phone]
+      );
+
+      const t = last.rows[0]?.t ? new Date(last.rows[0].t).getTime() : 0;
+
+      res.json({
+        paused: r.rowCount > 0,
+        within24h: t > 0 && Date.now() - t < 24 * 60 * 60 * 1000,
+      });
+
+    } catch (err) {
+      console.error('Dashboard bot-state error:', err);
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
+
+
+  app.post('/admin/api/bot-state/:phone', requireLogin, async (req, res) => {
+
+    try {
+      const phone = normalizePhone(req.params.phone);
+
+      if (req.body?.paused) {
+        await pool.query(
+          'INSERT INTO bot_paused (customer_phone) VALUES ($1) ON CONFLICT (customer_phone) DO NOTHING',
+          [phone]
+        );
+      } else {
+        await pool.query('DELETE FROM bot_paused WHERE customer_phone = $1', [phone]);
+      }
+
+      res.json({ ok: true, paused: !!req.body?.paused });
+
+    } catch (err) {
+      console.error('Dashboard bot-state set error:', err);
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
+
+
+  app.post('/admin/api/conversation/:phone/send', requireLogin, async (req, res) => {
+
+    try {
+      const phone = normalizePhone(req.params.phone);
+      const text = String(req.body?.text || '').trim().slice(0, 4000);
+
+      if (!text) {
+        return res.status(400).json({ error: 'empty' });
+      }
+
+      const p = await pool.query(
+        'SELECT 1 FROM bot_paused WHERE customer_phone = $1',
+        [phone]
+      );
+
+      if (!p.rowCount) {
+        return res.status(409).json({ error: 'bot_active' });
+      }
+
+      const last = await pool.query(
+        `SELECT MAX(created_at) AS t FROM conversations
+         WHERE customer_phone = $1 AND role = 'user'`,
+        [phone]
+      );
+
+      const t = last.rows[0]?.t ? new Date(last.rows[0].t).getTime() : 0;
+
+      if (!t || Date.now() - t >= 24 * 60 * 60 * 1000) {
+        return res.status(409).json({ error: 'window_closed' });
+      }
+
+      const ok = await sendText(phone, text);
+
+      if (!ok) {
+        return res.status(502).json({ error: 'send_failed' });
+      }
+
+      await saveConversation(phone, 'assistant', '[المدير] ' + text);
+
+      res.json({ ok: true });
+
+    } catch (err) {
+      console.error('Dashboard send error:', err);
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
+
+
   // =====================================================
   // Excel
   // =====================================================
@@ -1353,6 +1461,31 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     background: var(--palm-soft);
   }
 
+  .composer {
+    border-top: 1px solid var(--line);
+    background: var(--paper);
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  }
+  .composer .bot-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 8px; flex-wrap: wrap;
+  }
+  .bot-status { font-size: 14px; font-weight: 600; }
+  .bot-status.on { color: var(--palm); }
+  .bot-status.off { color: var(--hot); }
+  .composer .send-row { display: flex; gap: 8px; align-items: flex-end; }
+  .composer textarea {
+    flex: 1; min-height: 44px; max-height: 120px; resize: none;
+    font-size: 16px; padding: 10px;
+    border: 1px solid var(--line); border-radius: 8px; font-family: inherit;
+  }
+  .composer textarea:disabled { background: #EEF0EC; }
+  .composer .note { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .msg.admin {
+    align-self: flex-end;
+    background: #DDE8F7;
+    border: 1px solid #B9CDEB;
+  }
   .msg.template {
     align-self: flex-end;
     background: var(--gold-soft);
@@ -1717,6 +1850,17 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     <button id="drawerClose">إغلاق</button>
   </header>
   <div class="thread" id="thread"></div>
+  <div class="composer" id="composer">
+    <div class="bot-row">
+      <span class="bot-status on" id="botStatus">البوت شغّال</span>
+      <button type="button" class="btn btn-ghost btn-small" id="botToggle">إيقاف البوت</button>
+    </div>
+    <div class="send-row">
+      <textarea id="replyText" rows="1" placeholder="أوقف البوت أولاً عشان تقدر تكتب..." disabled></textarea>
+      <button type="button" class="btn" id="replySend" disabled>إرسال</button>
+    </div>
+    <div class="note" id="replyNote"></div>
+  </div>
 </div>
 
 <script>
@@ -2298,7 +2442,8 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
         : '') +
       convRows.slice(start).map((m) => {
         const isTpl = m.role === 'assistant' && String(m.message || '').startsWith('[قالب');
-        const cls = isTpl ? 'template' : (m.role === 'assistant' ? 'assistant' : 'user');
+        const isAdmin = m.role === 'assistant' && String(m.message || '').startsWith('[المدير]');
+        const cls = isTpl ? 'template' : (isAdmin ? 'admin' : (m.role === 'assistant' ? 'assistant' : 'user'));
         const status = m.tm_status ? ticks(m.tm_status, true) : '';
         const why = m.tm_status === 'failed' && m.tm_error ? '<span class="why">' + esc(String(m.tm_error).slice(0, 120)) + '</span>' : '';
         return '<div class="msg ' + cls + '">' + esc(m.message) + '<time><span>' + esc(fmt(m.created_at)) + '</span>' + status + why + '</time></div>';
@@ -2315,7 +2460,76 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     el.scrollTop = keepPlace ? el.scrollHeight - prevHeight : el.scrollHeight;
   }
 
+  let convPhone = null;
+  let botState = { paused: false, within24h: false };
+
+  function renderComposer() {
+    const paused = botState.paused;
+    const canType = paused && botState.within24h;
+
+    $('#botStatus').textContent = paused ? 'البوت موقوف — أنت اللي بترد' : 'البوت شغّال';
+    $('#botStatus').className = 'bot-status ' + (paused ? 'off' : 'on');
+    $('#botToggle').textContent = paused ? 'تشغيل البوت' : 'إيقاف البوت';
+    $('#replyText').disabled = !canType;
+    $('#replySend').disabled = !canType;
+    $('#replyText').placeholder = canType ? 'اكتب ردك هنا...' : 'أوقف البوت أولاً عشان تقدر تكتب...';
+    $('#replyNote').textContent = paused && !botState.within24h
+      ? 'مرّ أكثر من 24 ساعة على آخر رسالة من العميل، فواتساب ما يسمح بالرد النصي. أرسل له قالب.'
+      : '';
+  }
+
+  async function loadBotState() {
+    try { botState = await api('/admin/api/bot-state/' + encodeURIComponent(convPhone)); } catch (e) {}
+    renderComposer();
+  }
+
+  $('#botToggle').addEventListener('click', async () => {
+    if (!convPhone) return;
+    await api('/admin/api/bot-state/' + encodeURIComponent(convPhone), {
+      method: 'POST',
+      body: JSON.stringify({ paused: !botState.paused }),
+    });
+    await loadBotState();
+  });
+
+  $('#replySend').addEventListener('click', async () => {
+    const box = $('#replyText');
+    const text = box.value.trim();
+    if (!text || !convPhone) return;
+
+    $('#replySend').disabled = true;
+
+    try {
+      const r = await api('/admin/api/conversation/' + encodeURIComponent(convPhone) + '/send', {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      });
+
+      if (r.error) {
+        const msgs = {
+          bot_active: 'أوقف البوت أولاً.',
+          window_closed: 'مرّ أكثر من 24 ساعة، أرسل قالب بدل الرد النصي.',
+          send_failed: 'ما وصلت الرسالة. حاول مرة ثانية.',
+        };
+        $('#replyNote').textContent = msgs[r.error] || 'حدث خطأ.';
+      } else {
+        box.value = '';
+        $('#replyNote').textContent = '';
+        convRows = await api('/admin/api/conversation/' + encodeURIComponent(convPhone));
+        renderThread(false);
+      }
+    } catch (e) {
+      $('#replyNote').textContent = 'انقطع الاتصال.';
+    }
+
+    renderComposer();
+  });
+
   async function openConversation(phone) {
+    convPhone = phone;
+    botState = { paused: false, within24h: false };
+    renderComposer();
+    loadBotState();
     $('#drawerPhone').textContent = localPhone(phone);
     $('#drawerWa').href = 'https://wa.me/' + phone;
     $('#thread').innerHTML = '<div class="empty">جارٍ التحميل...</div>';
