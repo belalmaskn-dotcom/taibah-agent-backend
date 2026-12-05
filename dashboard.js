@@ -811,7 +811,7 @@ function registerDashboard(app, deps) {
 
     try {
       const which = req.body?.which === 'yesterday' ? 'yesterday' : 'today';
-      const r = await sendReportNow(which);
+      const r = await sendReportNow(which, req.body?.date);
 
       res.json({
         ok: true,
@@ -1764,7 +1764,9 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
             <select class="field" id="reportWhich" style="max-width:220px">
               <option value="today">اليوم (حتى الآن)</option>
               <option value="yesterday">أمس</option>
+              <option value="custom">تاريخ آخر...</option>
             </select>
+            <input type="date" class="field" id="reportDate" style="max-width:200px;display:none">
             <button type="button" class="btn" id="reportBtn">إرسال التقرير واتساب</button>
           </div>
           <div class="result" id="reportResult"></div>
@@ -2757,6 +2759,14 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
   $('#refreshBtn').addEventListener('click', refreshAll);
 
+  $('#reportWhich').addEventListener('change', () => {
+    const custom = $('#reportWhich').value === 'custom';
+    $('#reportDate').style.display = custom ? 'block' : 'none';
+    if (custom && !$('#reportDate').value) {
+      $('#reportDate').value = new Date(Date.now() + 3 * 3600 * 1000).toISOString().slice(0, 10);
+    }
+  });
+
   $('#reportBtn').addEventListener('click', async () => {
     const box = $('#reportResult');
     box.style.display = 'block';
@@ -2766,7 +2776,10 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     try {
       const r = await api('/admin/api/send-report', {
         method: 'POST',
-        body: JSON.stringify({ which: $('#reportWhich').value }),
+        body: JSON.stringify({
+          which: $('#reportWhich').value === 'yesterday' ? 'yesterday' : 'today',
+          date: $('#reportWhich').value === 'custom' ? $('#reportDate').value : '',
+        }),
       });
 
       if (r.error) {
