@@ -144,6 +144,63 @@ const DEFAULT_SEND_DELAY_SECONDS =
 const MAX_NUMBERS_PER_CAMPAIGN = 500;
 
 
+// قالب تنبيه المدير (يوصل حتى لو المدير ما راسل البوت آخر 24 ساعة)
+const MANAGER_ALERT_TEMPLATE =
+  process.env.MANAGER_ALERT_TEMPLATE ||
+  'manager_alert';
+
+// نسجّل آخر مرة كل رقم راسل فيها البوت (عشان نعرف هل نقدر نبعتله رسالة عادية)
+const lastInboundAt =
+  new Map();
+
+const SESSION_WINDOW_MS =
+  23 * 60 * 60 * 1000;
+
+function isWithin24h(phone) {
+
+  return (
+    Date.now() -
+    (lastInboundAt.get(normalizePhone(phone)) || 0)
+  ) < SESSION_WINDOW_MS;
+}
+
+
+// =====================================================
+// العقار المميز (إعلان التيك توك)
+// أي عميل يسأل عنه، البوت يرسل له الصورة والتفاصيل
+// =====================================================
+
+const FEATURED = {
+
+  imageFile: 'tiktok-building.jpg',
+
+  marker:
+    '[عقار إعلان التيك توك — عمارة تجارية حي البحر]',
+
+  caption:
+`أهلاً وحياك الله 🌹
+هذا العقار اللي في إعلان التيك توك:
+
+🏢 عمارة تجارية للبيع في حي البحر، المدينة المنورة
+
+• المساحة: 210 م²، واجهة رخام، بناء كامل
+• 4 أدوار: 9 شقق ومحلين بعدادات منفصلة
+• كل شقة: غرفتين وصالة ومطبخ وحمام
+• مؤجرة بالكامل (محلات وشقق)
+• الدخل لا يقل عن 250 ألف، والعائد السنوي يتجاوز 10٪
+• عمرها 9 سنوات فقط
+• أمام المسجد الأحمر، وتبعد كيلو ونصف عن المسجد النبوي ومسجد قباء، وقريبة جدًا من جادة
+
+💰 المطلوب: 1,990,000 ريال
+أقل سعر في السوق للجادين فقط.
+
+📍 الموقع:
+https://maps.app.goo.gl/SSZGwraAQD2SUUqN8?g_st=iw
+
+لأي سؤال اكتب لنا هنا، أو تواصل مع المدير العام: ${process.env.MANAGER_DISPLAY_NUMBER || '0544574050'} 📞`,
+};
+
+
 // ما نزعج المدير بنفس العميل أكثر من مرة كل 30 دقيقة
 const MANAGER_ALERT_COOLDOWN_MS =
   30 * 60 * 1000;
@@ -304,6 +361,14 @@ async function initializeDatabase() {
       customer_phone VARCHAR(30) PRIMARY KEY,
       after_id INT NOT NULL DEFAULT 0,
       reset_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // إيقاف البوت لعميل معيّن (لما المدير يرد بنفسه)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS bot_paused (
+      customer_phone VARCHAR(30) PRIMARY KEY,
+      paused_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
   `);
 
@@ -774,6 +839,69 @@ async function sendWhatsAppText(
 
     console.error(
       'WhatsApp send text error:',
+      JSON.stringify(
+        err.response?.data ||
+          err.message,
+        null,
+        2
+      )
+    );
+
+    return false;
+  }
+}
+
+
+// =====================================================
+// إرسال صورة (برابط) مع تعليق
+// =====================================================
+
+async function sendWhatsAppImage(
+  to,
+  imageUrl,
+  caption = ''
+) {
+
+  if (
+    !WHATSAPP_TOKEN ||
+    !PHONE_NUMBER_ID
+  ) {
+    return false;
+  }
+
+  try {
+
+    await axios.post(
+
+      `https://graph.facebook.com/v23.0/${PHONE_NUMBER_ID}/messages`,
+
+      {
+        messaging_product: 'whatsapp',
+        to: normalizePhone(to),
+        type: 'image',
+        image: {
+          link: imageUrl,
+          caption: String(caption || '').slice(0, 1000),
+        },
+      },
+
+      {
+        headers: {
+          Authorization:
+            `Bearer ${WHATSAPP_TOKEN}`,
+          'Content-Type':
+            'application/json',
+        },
+        timeout: 30000,
+      }
+    );
+
+    return true;
+
+  } catch (err) {
+
+    console.error(
+      'WhatsApp send image error:',
       JSON.stringify(
         err.response?.data ||
           err.message,
@@ -1927,6 +2055,144 @@ async function saveViewingRequest(
 
 
 // =====================================================
+// إرسال تنبيه لرقم إدارة (للمدير أو لأي رقم إدارة)
+// - لو الرقم راسل البوت آخر 24 ساعة: رسالة عادية
+// - غير كذا: قالب التنبيه (يوصل دائمًا)
+// =====================================================
+
+function cleanTemplateParam(value, max = 300) {
+
+  return String(value || '')
+    .replace(/[\r\n\t]+/g, ' — ')
+    .replace(/ {2,}/g, ' ')
+    .trim()
+    .slice(0, max) || '-';
+}
+
+
+async function sendAlertTemplate(
+  to,
+  alert
+) {
+
+  try {
+
+    const response =
+      await axios.post(
+
+        `https://graph.facebook.com/v23.0/${PHONE_NUMBER_ID}/messages`,
+
+        {
+          messaging_product: 'whatsapp',
+          to: normalizePhone(to),
+          type: 'template',
+          template: {
+            name: MANAGER_ALERT_TEMPLATE,
+            language: { code: 'ar' },
+            components: [
+              {
+                type: 'body',
+                parameters: [
+                  { type: 'text', text: cleanTemplateParam(alert.label, 60) },
+                  { type: 'text', text: cleanTemplateParam(`+${alert.phone}`, 30) },
+                  { type: 'text', text: cleanTemplateParam(alert.details, 500) },
+                  { type: 'text', text: `https://wa.me/${alert.phone}` },
+                ],
+              },
+            ],
+          },
+        },
+
+        {
+          headers: {
+            Authorization:
+              `Bearer ${WHATSAPP_TOKEN}`,
+            'Content-Type':
+              'application/json',
+          },
+          timeout: 30000,
+        }
+      );
+
+    trackMessage(
+      response?.data?.messages?.[0]?.id,
+      normalizePhone(to),
+      MANAGER_ALERT_TEMPLATE
+    );
+
+    return { ok: true };
+
+  } catch (err) {
+
+    const details =
+      err.response?.data?.error ||
+      err.message;
+
+    return {
+      ok: false,
+      error:
+        details?.error_user_msg ||
+        details?.message ||
+        String(details),
+    };
+  }
+}
+
+
+async function deliverAlert(
+  to,
+  alert
+) {
+
+  if (isWithin24h(to)) {
+
+    if (await sendWhatsAppText(to, alert.text)) {
+      return true;
+    }
+  }
+
+  const result =
+    await sendAlertTemplate(
+      to,
+      alert
+    );
+
+  if (result.ok) {
+    return true;
+  }
+
+  console.error(
+    `❌ قالب التنبيه "${MANAGER_ALERT_TEMPLATE}" ما اشتغل مع ${to}: ${result.error}`
+  );
+
+  // آخر محاولة: رسالة عادية (تنجح لو نافذة الـ 24 ساعة مفتوحة فعلاً)
+  if (!isWithin24h(to)) {
+    return sendWhatsAppText(to, alert.text);
+  }
+
+  return false;
+}
+
+
+function alertRecipients(
+  exceptPhone = ''
+) {
+
+  return [
+    ...new Set(
+      [
+        MANAGER_WHATSAPP_NUMBER,
+        ...ADMIN_WHATSAPP_NUMBERS,
+      ].filter(Boolean)
+    ),
+  ].filter(
+    (n) =>
+      n !== normalizePhone(exceptPhone)
+  );
+}
+
+
+// =====================================================
 // تنبيه الإدارة بطلب المعاينة
 // =====================================================
 
@@ -1934,11 +2200,10 @@ async function notifyAdminsAboutViewing(
   request
 ) {
 
-  if (!ADMIN_WHATSAPP_NUMBERS.length) {
-    return;
-  }
+  const details =
+`العقار: ${request.propertyName} — اليوم: ${request.day} — الوقت: ${request.time} — الصفة: ${request.customerType}`;
 
-  const message =
+  const text =
 `🏠 طلب معاينة جديد
 
 العقار:
@@ -1958,12 +2223,17 @@ ${request.customerType}`;
 
   for (
     const adminPhone
-    of ADMIN_WHATSAPP_NUMBERS
+    of alertRecipients()
   ) {
 
-    await sendWhatsAppText(
+    await deliverAlert(
       adminPhone,
-      message
+      {
+        label: 'طلب معاينة جديد 🏠',
+        phone: normalizePhone(request.customerPhone),
+        details,
+        text,
+      }
     );
   }
 }
@@ -1971,6 +2241,10 @@ ${request.customerType}`;
 
 // =====================================================
 // التحويل للمدير العام
+// kind:
+//   question   = البوت ما قدر يجاوب
+//   ready      = عميل جاهز للشراء
+//   interested = عميل مهتم
 // =====================================================
 
 function managerLineForCustomer() {
@@ -1982,10 +2256,32 @@ ${MANAGER_DISPLAY_NUMBER} 📞`
 }
 
 
+const ALERT_KINDS = {
+
+  question: {
+    label: 'عميل يحتاج تواصل 🔔',
+    intro: 'البوت ما قدر يجاوب على سؤال العميل.',
+    detailsTitle: 'سؤاله',
+  },
+
+  ready: {
+    label: 'عميل جاهز للشراء 🔥',
+    intro: 'العميل طلب الحجز، تواصل معه بأسرع وقت.',
+    detailsTitle: 'التفاصيل',
+  },
+
+  interested: {
+    label: 'عميل مهتم ⭐',
+    intro: 'العميل أبدى اهتمام، يفضل التواصل معه.',
+    detailsTitle: 'التفاصيل',
+  },
+};
+
+
 async function escalateToManager(
   customerPhone,
   question,
-  urgent = false
+  kind = 'question'
 ) {
 
   const phone =
@@ -1993,24 +2289,24 @@ async function escalateToManager(
       customerPhone
     );
 
-  // لو المدير نفسه هو اللي يكلم البوت، ما نبلغه عن نفسه
-  if (
-    !MANAGER_WHATSAPP_NUMBER ||
-    phone === MANAGER_WHATSAPP_NUMBER
-  ) {
-    return;
-  }
+  const type =
+    ALERT_KINDS[kind] ||
+    ALERT_KINDS.question;
 
-  // منع الإزعاج: تنبيه واحد لنفس العميل كل 30 دقيقة
+  // منع الإزعاج: تنبيه واحد لنفس العميل ونفس النوع كل 30 دقيقة
+  // (تنبيه "جاهز للشراء" يوصل دائمًا)
+  const key =
+    `${phone}:${kind}`;
+
   const now =
     Date.now();
 
   const last =
-    lastManagerAlert.get(phone) ||
+    lastManagerAlert.get(key) ||
     0;
 
   if (
-    !urgent &&
+    kind !== 'ready' &&
     now - last <
     MANAGER_ALERT_COOLDOWN_MS
   ) {
@@ -2022,15 +2318,26 @@ async function escalateToManager(
     return;
   }
 
+  const recipients =
+    alertRecipients(phone);
+
+  // لو المدير نفسه هو اللي يكلم البوت، ما نبلغه عن نفسه
+  if (!recipients.length) {
+    return;
+  }
+
   lastManagerAlert.set(
-    phone,
+    key,
     now
   );
 
-  const message =
-`${urgent ? '🔥 عميل جاهز للشراء' : '🔔 عميل يحتاج تواصل'}
+  const details =
+    String(question || '').slice(0, 800);
 
-${urgent ? 'العميل طلب الحجز، تواصل معه بأسرع وقت.' : 'البوت ما قدر يجاوب على سؤال العميل.'}
+  const text =
+`${type.label}
+
+${type.intro}
 
 رقم العميل:
 +${phone}
@@ -2038,20 +2345,32 @@ ${urgent ? 'العميل طلب الحجز، تواصل معه بأسرع وقت
 للتواصل معه مباشرة:
 https://wa.me/${phone}
 
-${urgent ? 'التفاصيل' : 'سؤاله'}:
-${String(question || '').slice(0, 800)}`;
+${type.detailsTitle}:
+${details}`;
 
-  const sent =
-    await sendWhatsAppText(
-      MANAGER_WHATSAPP_NUMBER,
-      message
+  let anySent = false;
+
+  for (const to of recipients) {
+
+    const ok =
+      await deliverAlert(
+        to,
+        {
+          label: type.label,
+          phone,
+          details,
+          text,
+        }
+      );
+
+    console.log(
+      ok
+        ? `📨 تم تبليغ ${to} عن العميل ${phone} (${kind})`
+        : `❌ ما قدرنا نبلغ ${to} عن العميل ${phone}`
     );
 
-  console.log(
-    sent
-      ? `📨 تم تبليغ المدير عن العميل ${phone}`
-      : `❌ ما قدرنا نبلغ المدير عن العميل ${phone} (غالبًا المدير ما راسل رقم البوت آخر 24 ساعة)`
-  );
+    anySent = anySent || ok;
+  }
 
   try {
 
@@ -2068,7 +2387,7 @@ ${String(question || '').slice(0, 800)}`;
       [
         phone,
         String(question || ''),
-        sent,
+        anySent,
       ]
     );
 
@@ -3575,8 +3894,163 @@ async function extractIncomingContent(
 
 
 // =====================================================
+// عقار إعلان التيك توك
+// =====================================================
+
+const PROPERTY_TYPE_WORDS = new Set([
+  'فيلا', 'فله', 'فلل', 'شقه', 'شقق', 'ارض', 'اراضي',
+  'دور', 'ادوار', 'استراحه', 'مزرعه', 'قصر', 'فندق',
+  'محطه', 'عماره', 'عمائر', 'عمارات', 'ايجار', 'للايجار',
+]);
+
+const GENERIC_INQUIRY_WORDS = new Set([
+  'العقار', 'العماره', 'عقار', 'تفاصيل', 'التفاصيل',
+  'السعر', 'سعر', 'استفسار', 'اسال', 'سؤال', 'متاح',
+  'موجود', 'الموقع', 'موقع', 'كم',
+]);
+
+
+function isFeaturedInquiry(
+  text,
+  history = []
+) {
+
+  // ما نرسله مرتين لنفس العميل
+  if (
+    history.some(
+      (m) =>
+        String(m.content || '')
+          .includes('عقار إعلان التيك توك')
+    )
+  ) {
+    return false;
+  }
+
+  const t =
+    normalizeForStop(text);
+
+  if (!t) {
+    return false;
+  }
+
+  const compact =
+    t.replace(/\s/g, '');
+
+  const words =
+    t.split(' ');
+
+  // 1) كلام واضح إنه عن العقار اللي في الإعلان
+  if (/tik ?tok|تيك ?توك|تيكتوك|تك ?توك/.test(t)) {
+    return true;
+  }
+
+  if (
+    t.includes('اعلان') &&
+    /(عقار|عماره|شفت|تفاصيل|سعر|استفسار|اسال|ابي|ابغي|ابغا)/.test(t)
+  ) {
+    return true;
+  }
+
+  if (
+    t.includes('عماره') &&
+    (
+      t.includes('البحر') ||
+      t.includes('المسجد الاحمر') ||
+      t.includes('جاده')
+    )
+  ) {
+    return true;
+  }
+
+  if (compact.includes('1990000')) {
+    return true;
+  }
+
+  // 2) سؤال عام (بدون نوع عقار) من عميل جديد
+  const hasProperties =
+    history.some(
+      (m) =>
+        m.role === 'assistant' &&
+        /عرض رقم|مشروع الرونق|\[قالب/.test(
+          String(m.content || '')
+        )
+    );
+
+  if (
+    history.length <= 4 &&
+    !hasProperties &&
+    t.length <= 80 &&
+    words.some((w) => GENERIC_INQUIRY_WORDS.has(w)) &&
+    !words.some((w) => PROPERTY_TYPE_WORDS.has(w))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+
+async function sendFeaturedProperty(
+  customerPhone,
+  userText
+) {
+
+  console.log(
+    `📣 العميل ${customerPhone} سأل عن عقار إعلان التيك توك`
+  );
+
+  const imageUrl =
+    `${PUBLIC_BASE_URL}/media/${FEATURED.imageFile}`;
+
+  let ok =
+    await sendWhatsAppImage(
+      customerPhone,
+      imageUrl,
+      FEATURED.caption
+    );
+
+  // لو الصورة ما انرسلت، نرسل التفاصيل كنص
+  if (!ok) {
+
+    ok =
+      await sendWhatsAppText(
+        customerPhone,
+        FEATURED.caption
+      );
+  }
+
+  await saveConversation(
+    customerPhone,
+    'assistant',
+    `${FEATURED.marker}\n${FEATURED.caption}`
+  );
+
+  await escalateToManager(
+    customerPhone,
+    `سأل عن عقار إعلان التيك توك (عمارة تجارية في حي البحر، 1,990,000 ريال).\nرسالته: ${userText}`,
+    'interested'
+  );
+}
+
+
+// =====================================================
 // معالجة رسالة عميل واحدة
 // =====================================================
+
+async function isBotPaused(phone) {
+
+  try {
+    const r = await pool.query(
+      'SELECT 1 FROM bot_paused WHERE customer_phone = $1',
+      [normalizePhone(phone)]
+    );
+    return r.rowCount > 0;
+  } catch (err) {
+    console.error('isBotPaused error:', err.message);
+    return false;
+  }
+}
+
 
 async function processCustomerMessage(
   message
@@ -3591,10 +4065,29 @@ async function processCustomerMessage(
     return;
   }
 
+  lastInboundAt.set(
+    from,
+    Date.now()
+  );
+
   const incoming =
     await extractIncomingContent(
       message
     );
+
+  // البوت موقوف لهذا العميل: نحفظ رسالته للمدير في اللوحة ولا نردّ
+  if (await isBotPaused(from)) {
+
+    await saveConversation(
+      from,
+      'user',
+      String(incoming.text || '').trim() ||
+        `[${incoming.type || message.type || 'رسالة'}]`
+    );
+
+    console.log(`Bot paused for ${from}: message saved, no reply`);
+    return;
+  }
 
   // Sticker
   if (incoming.type === 'sticker') {
@@ -3815,6 +4308,20 @@ async function processCustomerMessage(
     return;
   }
 
+  // 2.5) عميل يسأل عن العقار اللي في إعلان التيك توك
+  if (
+    !activeSession &&
+    isFeaturedInquiry(userText, history)
+  ) {
+
+    await sendFeaturedProperty(
+      from,
+      userText
+    );
+
+    return;
+  }
+
   // نظام المعاينة
   const viewingResult =
     await processViewingFlow({
@@ -3911,7 +4418,17 @@ async function processCustomerMessage(
       result.managerNote
         ? `${result.managerNote}\n(رسالة العميل: ${userText})`
         : userText,
-      Boolean(result.managerNote)
+      result.managerNote
+        ? 'ready'
+        : 'question'
+    );
+
+  } else if (result.interested) {
+
+    await escalateToManager(
+      from,
+      `رسالة العميل: ${userText}`,
+      'interested'
     );
   }
 }
@@ -4030,6 +4547,8 @@ registerDashboard(app, {
   setCampaignStatus,
   extractNumbers,
   createReportWorkbook,
+  sendText: sendWhatsAppText,
+  saveConversation,
   password: DASHBOARD_PASSWORD,
   maxNumbersPerCampaign: MAX_NUMBERS_PER_CAMPAIGN,
   defaultDelaySeconds: DEFAULT_SEND_DELAY_SECONDS,
@@ -4104,7 +4623,11 @@ async function startServer() {
         );
 
         console.log(
-          `Manager escalation: ${MANAGER_WHATSAPP_NUMBER}`
+          `Manager escalation: ${MANAGER_WHATSAPP_NUMBER} (alert template: ${MANAGER_ALERT_TEMPLATE}, recipients: ${alertRecipients().length})`
+        );
+
+        console.log(
+          `Featured property: ${FEATURED.imageFile} ${fs.existsSync(path.join(__dirname, FEATURED.imageFile)) ? '(image found)' : '(IMAGE MISSING - upload it to GitHub)'}`
         );
 
         console.log(
