@@ -18,6 +18,7 @@ function registerDashboard(app, deps) {
     createReportWorkbook,
     sendText,
     saveConversation,
+    sendReportNow,
     password,
     maxNumbersPerCampaign = 500,
     defaultDelaySeconds = 8,
@@ -803,6 +804,27 @@ function registerDashboard(app, deps) {
     }
   });
 
+
+
+  // إرسال التقرير الآن (زرار في اللوحة)
+  app.post('/admin/api/send-report', requireLogin, async (req, res) => {
+
+    try {
+      const which = req.body?.which === 'yesterday' ? 'yesterday' : 'today';
+      const r = await sendReportNow(which);
+
+      res.json({
+        ok: true,
+        delivered: r.delivered,
+        recipients: r.recipients,
+        text: r.fullText,
+      });
+
+    } catch (err) {
+      console.error('Dashboard send-report error:', err);
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
 
   // =====================================================
   // Excel
@@ -1734,6 +1756,19 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 
         <h3 class="sub">حالة القوالب المرسلة</h3>
         <div class="ledger" id="ledger2"></div>
+
+        <div class="card" style="margin-top:22px">
+          <h3>التقرير اليومي</h3>
+          <p class="hint" style="margin:0 0 12px">يوصل للمدير على واتساب، وبيتبعت تلقائيًا كل يوم 12 بالليل.</p>
+          <div class="row-actions" style="margin-top:0">
+            <select class="field" id="reportWhich" style="max-width:220px">
+              <option value="today">اليوم (حتى الآن)</option>
+              <option value="yesterday">أمس</option>
+            </select>
+            <button type="button" class="btn" id="reportBtn">إرسال التقرير واتساب</button>
+          </div>
+          <div class="result" id="reportResult"></div>
+        </div>
 
         <div class="hotlist">
           <h3>عملاء جاهزون للشراء</h3>
@@ -2721,6 +2756,33 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
   }
 
   $('#refreshBtn').addEventListener('click', refreshAll);
+
+  $('#reportBtn').addEventListener('click', async () => {
+    const box = $('#reportResult');
+    box.style.display = 'block';
+    box.textContent = 'جارٍ تجهيز التقرير...';
+    $('#reportBtn').disabled = true;
+
+    try {
+      const r = await api('/admin/api/send-report', {
+        method: 'POST',
+        body: JSON.stringify({ which: $('#reportWhich').value }),
+      });
+
+      if (r.error) {
+        box.textContent = 'حدث خطأ. حاول مرة أخرى.';
+      } else {
+        const head = r.delivered
+          ? 'تم الإرسال إلى ' + r.delivered + ' من ' + r.recipients + ' رقم.'
+          : 'ما وصل لأي رقم: واتساب يحتاج أن يكون المدير راسل البوت خلال آخر 24 ساعة، أو يكون قالب التقرير جاهز. التقرير تحت للقراءة هنا.';
+        box.textContent = head + '\n\n' + r.text;
+      }
+    } catch (e) {
+      box.textContent = 'انقطع الاتصال.';
+    }
+
+    $('#reportBtn').disabled = false;
+  });
 
   fetch('/admin/api/me', { credentials: 'same-origin' })
     .then((r) => r.json())
